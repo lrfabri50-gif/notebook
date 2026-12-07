@@ -10,3 +10,4 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', () => {
   // Pass-through: sempre busca dados atualizados do servidor
 });
+
