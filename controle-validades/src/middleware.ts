@@ -9,6 +9,20 @@ export async function middleware(request: NextRequest) {
   const token = request.cookies.get('auth_token')?.value;
   const { pathname } = request.nextUrl;
 
+  // Libera arquivos públicos de PWA (manifest, service worker, ícones)
+  if (
+    pathname === '/manifest.webmanifest' ||
+    pathname === '/manifest.json' ||
+    pathname === '/sw.js' ||
+    pathname.endsWith('.png') ||
+    pathname.endsWith('.svg') ||
+    pathname.endsWith('.ico') ||
+    pathname.endsWith('.jpg') ||
+    pathname.endsWith('.webp')
+  ) {
+    return NextResponse.next();
+  }
+
   // Se já estiver logado e tentar acessar /login ou /register, vai pro painel
   if (pathname === '/login' || pathname === '/register') {
     if (token) {
@@ -62,6 +76,6 @@ export const config = {
      * - favicon.ico (favicon file)
      * - logo.png, logo-empresa.png etc
      */
-    '/((?!api|_next/static|_next/image|favicon.ico|.*\\.png|.*\\.svg).*)',
+    '/((?!api|_next/static|_next/image|favicon.ico|manifest\\.webmanifest|manifest\\.json|sw\\.js|.*\\.png|.*\\.svg|.*\\.ico|.*\\.jpg|.*\\.webp).*)',
   ],
 };
