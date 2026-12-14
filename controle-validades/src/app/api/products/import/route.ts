@@ -1,6 +1,32 @@
 import { NextResponse } from 'next/server';
 import { getSession } from '@/lib/auth';
 import { prisma } from '@/lib/prisma';
+import crypto from 'crypto';
+
+export const maxDuration = 60;
+
+interface ParsedRow {
+  barcode: string;
+  description: string;
+  departmentName: string;
+  expirationDate: Date | null;
+  quantity: number;
+}
+
+function parseExpiration(expirationStr: string): Date | null {
+  if (!expirationStr) return null;
+  let expirationDate: Date | null = null;
+  if (expirationStr.includes('/')) {
+    const [day, month, year] = expirationStr.split('/');
+    if (day && month && year) {
+      const yyyy = year.length === 2 ? `20${year}` : year;
+      expirationDate = new Date(`${yyyy}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T00:00:00Z`);
+    }
+  } else if (expirationStr.includes('-')) {
+    expirationDate = new Date(`${expirationStr}T00:00:00Z`);
+  }
+  return expirationDate && !isNaN(expirationDate.getTime()) ? expirationDate : null;
+}
 
 export async function POST(request: Request) {
   try {
@@ -11,10 +37,9 @@ export async function POST(request: Request) {
 
     const storeId = session.storeId as string;
 
-    // Check if it's FormData
     const contentType = request.headers.get('content-type') || '';
     if (!contentType.includes('multipart/form-data')) {
-        return NextResponse.json({ error: 'Formato inválido. Envie como multipart/form-data.' }, { status: 400 });
+      return NextResponse.json({ error: 'Formato inválido. Envie como multipart/form-data.' }, { status: 400 });
     }
 
     const formData = await request.formData();
@@ -24,46 +49,41 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Nenhum arquivo enviado' }, { status: 400 });
     }
 
-    // Try to decode as Windows-1252/ISO-8859-1 since Excel CSVs often use it in Brazil
+    // Decodifica UTF-8 com fallback para ISO-8859-1 (padrão Excel Brasil)
     const buffer = Buffer.from(await file.arrayBuffer());
     let text = new TextDecoder('utf-8').decode(buffer);
-    
-    // Fallback if there are strange characters like "Descrio"
-    if (text.includes('')) {
-        text = new TextDecoder('iso-8859-1').decode(buffer);
+    if (text.includes('\uFFFD')) {
+      text = new TextDecoder('iso-8859-1').decode(buffer);
     }
 
-    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
 
     if (lines.length === 0) {
       return NextResponse.json({ error: 'Arquivo vazio' }, { status: 400 });
     }
 
-    // Determine separator from the first line
     const firstLine = lines[0];
     const separator = firstLine.includes(';') ? ';' : ',';
 
-    // Verify if first line is header
     let startIdx = 0;
     const lowerFirstLine = firstLine.toLowerCase();
-    if (lowerFirstLine.includes('barras') || lowerFirstLine.includes('cód') || lowerFirstLine.includes('codigo') || lowerFirstLine.includes('desc')) {
+    if (
+      lowerFirstLine.includes('barras') ||
+      lowerFirstLine.includes('cód') ||
+      lowerFirstLine.includes('codigo') ||
+      lowerFirstLine.includes('desc')
+    ) {
       startIdx = 1;
     }
 
-    let successCount = 0;
-    const departmentCache = new Map<string, string>(); // name -> id
-
-    // Load existing departments to cache
-    const existingDepts = await prisma.department.findMany({
-      where: { storeId }
-    });
-    existingDepts.forEach((d: any) => departmentCache.set(d.name.toLowerCase(), d.id));
+    const parsedRows: ParsedRow[] = [];
+    const neededDeptNames = new Map<string, string>(); // lower -> original
 
     for (let i = startIdx; i < lines.length; i++) {
-      const line = lines[i];
-      const parts = line.split(separator);
-      
-      // Pad empty parts if line is like 'SEM GTIN;0;' -> ['SEM GTIN', '0', '']
+      const parts = lines[i].split(separator);
       const barcode = (parts[0] || '').trim().replace(/^"|"$/g, '');
       const description = (parts[1] || '').trim().replace(/^"|"$/g, '');
       const departmentName = (parts[2] || '').trim().replace(/^"|"$/g, '');
@@ -72,97 +92,169 @@ export async function POST(request: Request) {
 
       if (!barcode || !description) continue;
 
-      // Reject scientific notation from Excel (e.g., 7,89E+12)
       if (barcode.toUpperCase().includes('E+')) {
-         return NextResponse.json({ 
-             error: `O código de barras "${barcode}" na linha ${i+1} está no formato científico do Excel (ex: 7,89E+12). Formate a coluna de códigos como NÚMERO sem decimais no Excel antes de salvar o CSV.` 
-         }, { status: 400 });
+        return NextResponse.json(
+          {
+            error: `O código de barras "${barcode}" na linha ${i + 1} está no formato científico do Excel (ex: 7,89E+12). Formate a coluna de códigos como NÚMERO sem decimais no Excel antes de salvar o CSV.`,
+          },
+          { status: 400 }
+        );
       }
-
-      let departmentId = null;
 
       if (departmentName) {
-        const deptKey = departmentName.toLowerCase();
-        departmentId = departmentCache.get(deptKey);
-
-        if (!departmentId) {
-          // Create department
-          const newDept = await prisma.department.create({
-            data: {
-              name: departmentName,
-              storeId: storeId,
-            }
-          });
-          departmentId = newDept.id;
-          departmentCache.set(deptKey, departmentId);
+        const key = departmentName.toLowerCase();
+        if (!neededDeptNames.has(key)) {
+          neededDeptNames.set(key, departmentName);
         }
       }
 
-      const existingProducts = await prisma.product.findMany({
-        where: {
-          storeId: storeId,
-          barcode: barcode
-        }
+      parsedRows.push({
+        barcode,
+        description,
+        departmentName,
+        expirationDate: parseExpiration(expirationStr),
+        quantity: parseInt(quantityStr, 10) || 1,
       });
-
-      const exactMatch = existingProducts.find(p => p.description === description);
-
-      let productId = exactMatch?.id;
-
-      if (exactMatch) {
-        await prisma.product.update({
-          where: { id: exactMatch.id },
-          data: { departmentId: departmentId }
-        });
-      } else {
-        const newProduct = await prisma.product.create({
-          data: {
-            storeId: storeId,
-            barcode: barcode,
-            description: description,
-            departmentId: departmentId
-          }
-        });
-        productId = newProduct.id;
-      }
-
-      // Handle Collection if Expiration Date is provided
-      if (productId && expirationStr) {
-        let expirationDate: Date | null = null;
-        if (expirationStr.includes('/')) {
-          const [day, month, year] = expirationStr.split('/');
-          if (day && month && year) {
-            expirationDate = new Date(`${year}-${month}-${day}T00:00:00`);
-          }
-        } else if (expirationStr.includes('-')) {
-          expirationDate = new Date(`${expirationStr}T00:00:00`);
-        }
-
-        if (expirationDate && !isNaN(expirationDate.getTime())) {
-          const qty = parseInt(quantityStr, 10) || 1;
-          await prisma.collection.create({
-            data: {
-              productId: productId,
-              storeId: storeId,
-              expirationDate: expirationDate,
-              quantity: qty,
-              status: 'pending'
-            }
-          });
-        }
-      }
-      
-      successCount++;
     }
 
-    return NextResponse.json({ 
-      success: true,
-      message: 'Importação concluída', 
-      count: successCount 
+    if (parsedRows.length === 0) {
+      return NextResponse.json({ error: 'Nenhum produto válido encontrado no arquivo CSV.' }, { status: 400 });
+    }
+
+    // 1. Carrega departamentos e produtos existentes em paralelo (apenas 2 consultas)
+    const [existingDepts, existingProducts] = await Promise.all([
+      prisma.department.findMany({
+        where: { storeId },
+        select: { id: true, name: true },
+      }),
+      prisma.product.findMany({
+        where: { storeId },
+        select: { id: true, barcode: true, description: true, departmentId: true },
+      }),
+    ]);
+
+    const departmentCache = new Map<string, string>();
+    existingDepts.forEach((d) => departmentCache.set(d.name.toLowerCase(), d.id));
+
+    // 2. Cria todos os departamentos novos em um único lote
+    const newDeptsToCreate: { id: string; name: string; storeId: string }[] = [];
+    neededDeptNames.forEach((originalName, lowerKey) => {
+      if (!departmentCache.has(lowerKey)) {
+        const id = crypto.randomUUID();
+        departmentCache.set(lowerKey, id);
+        newDeptsToCreate.push({ id, name: originalName, storeId });
+      }
     });
 
+    if (newDeptsToCreate.length > 0) {
+      await prisma.department.createMany({ data: newDeptsToCreate });
+    }
+
+    // 3. Mapeia produtos existentes por (barcode + description)
+    const existingProductMap = new Map<string, { id: string; departmentId: string | null }>();
+    existingProducts.forEach((p) => {
+      existingProductMap.set(`${p.barcode}||${p.description}`, {
+        id: p.id,
+        departmentId: p.departmentId,
+      });
+    });
+
+    const productsToCreate: {
+      id: string;
+      storeId: string;
+      barcode: string;
+      description: string;
+      departmentId: string | null;
+    }[] = [];
+    const productsToUpdate: { id: string; departmentId: string | null }[] = [];
+    const collectionsToCreate: {
+      productId: string;
+      storeId: string;
+      expirationDate: Date;
+      quantity: number;
+      status: string;
+    }[] = [];
+
+    for (const row of parsedRows) {
+      const departmentId = row.departmentName
+        ? departmentCache.get(row.departmentName.toLowerCase()) || null
+        : null;
+
+      const key = `${row.barcode}||${row.description}`;
+      const existing = existingProductMap.get(key);
+      let productId: string;
+
+      if (existing) {
+        productId = existing.id;
+        if (departmentId && existing.departmentId !== departmentId) {
+          existing.departmentId = departmentId;
+          productsToUpdate.push({ id: productId, departmentId });
+        }
+      } else {
+        productId = crypto.randomUUID();
+        existingProductMap.set(key, { id: productId, departmentId });
+        productsToCreate.push({
+          id: productId,
+          storeId,
+          barcode: row.barcode,
+          description: row.description,
+          departmentId,
+        });
+      }
+
+      if (row.expirationDate) {
+        collectionsToCreate.push({
+          productId,
+          storeId,
+          expirationDate: row.expirationDate,
+          quantity: row.quantity,
+          status: 'pending',
+        });
+      }
+    }
+
+    // 4. Insere produtos novos em lotes de 500 (ultra rápido)
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < productsToCreate.length; i += CHUNK_SIZE) {
+      await prisma.product.createMany({
+        data: productsToCreate.slice(i, i + CHUNK_SIZE),
+      });
+    }
+
+    // 5. Atualiza departamentos alterados (se houver) em blocos paralelos
+    const UPDATE_BATCH = 50;
+    for (let i = 0; i < productsToUpdate.length; i += UPDATE_BATCH) {
+      const batch = productsToUpdate.slice(i, i + UPDATE_BATCH);
+      await Promise.all(
+        batch.map((item) =>
+          prisma.product.update({
+            where: { id: item.id },
+            data: { departmentId: item.departmentId },
+          })
+        )
+      );
+    }
+
+    // 6. Insere coletas de validade (se informadas no CSV) em lotes de 500
+    for (let i = 0; i < collectionsToCreate.length; i += CHUNK_SIZE) {
+      await prisma.collection.createMany({
+        data: collectionsToCreate.slice(i, i + CHUNK_SIZE),
+      });
+    }
+
+    return NextResponse.json({
+      success: true,
+      message: 'Importação concluída',
+      count: parsedRows.length,
+      created: productsToCreate.length,
+      updated: productsToUpdate.length,
+      collections: collectionsToCreate.length,
+    });
   } catch (error: any) {
     console.error('Import error:', error);
-    return NextResponse.json({ error: error.message || 'Erro interno ao importar produtos' }, { status: 500 });
+    return NextResponse.json(
+      { error: error.message || 'Erro interno ao importar produtos' },
+      { status: 500 }
+    );
   }
 }

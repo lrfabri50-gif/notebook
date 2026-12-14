@@ -1,4 +1,4 @@
-// Service Worker mínimo para habilitar instalação PWA (Artos Validades)
+// Service Worker leve para instalação PWA (sem interceptar fetch para máxima velocidade)
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -6,8 +6,3 @@ self.addEventListener('install', () => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
-
-self.addEventListener('fetch', () => {
-  // Pass-through: sempre busca dados atualizados do servidor
-});
-

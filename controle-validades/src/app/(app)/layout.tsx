@@ -11,42 +11,43 @@ export default async function AppGroup({ children }: { children: React.ReactNode
     redirect('/login');
   }
 
-  let isMaster = false;
-  if (session.userId) {
-    const currentUser = await prisma.user.findUnique({
-      where: { id: session.userId as string },
-      select: { email: true }
-    });
-    isMaster = isMasterAdminEmail(currentUser?.email);
-  }
+  // Busca usuário e loja em paralelo para máxima velocidade de carregamento
+  const [currentUser, store] = await Promise.all([
+    session.userId
+      ? prisma.user.findUnique({
+          where: { id: session.userId as string },
+          select: { email: true }
+        })
+      : Promise.resolve(null),
+    session.storeId
+      ? prisma.store.findUnique({
+          where: { id: session.storeId as string },
+          select: {
+            name: true,
+            subscription: {
+              select: {
+                status: true,
+                trialEndDate: true,
+                createdAt: true
+              }
+            }
+          }
+        })
+      : Promise.resolve(null)
+  ]);
 
-  // Busca o nome real da loja e status da assinatura no banco
+  const isMaster = isMasterAdminEmail(currentUser?.email);
   let storeName = 'Loja Principal';
   let daysRemaining: number | null = null;
 
-  if (session.storeId) {
-    const store = await prisma.store.findUnique({
-      where: { id: session.storeId as string },
-      select: {
-        name: true,
-        subscription: {
-          select: {
-            status: true,
-            trialEndDate: true,
-            createdAt: true
-          }
-        }
-      }
-    });
-    if (store) {
-      storeName = store.name;
-      if (store.subscription?.status === 'trial') {
-        const end = store.subscription.trialEndDate
-          ? new Date(store.subscription.trialEndDate)
-          : new Date(new Date(store.subscription.createdAt || new Date()).getTime() + 7 * 24 * 60 * 60 * 1000);
-        const diff = end.getTime() - new Date().getTime();
-        daysRemaining = Math.max(0, Math.min(7, Math.ceil(diff / (1000 * 3600 * 24))));
-      }
+  if (store) {
+    storeName = store.name;
+    if (store.subscription?.status === 'trial') {
+      const end = store.subscription.trialEndDate
+        ? new Date(store.subscription.trialEndDate)
+        : new Date(new Date(store.subscription.createdAt || new Date()).getTime() + 7 * 24 * 60 * 60 * 1000);
+      const diff = end.getTime() - new Date().getTime();
+      daysRemaining = Math.max(0, Math.min(7, Math.ceil(diff / (1000 * 3600 * 24))));
     }
   }
 

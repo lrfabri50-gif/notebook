@@ -57,14 +57,19 @@ export default async function DashboardPage() {
   const last7Days = new Date(todayUTC);
   last7Days.setUTCDate(todayUTC.getUTCDate() - 7);
 
-  // Consultas principais
+  const endFormattedDate = todayUTC.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+  const startFormattedDate = last7Days.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+
+  // Consultas principais em paralelo único e leve (sem carregar catálogo inteiro de produtos)
   const [
     totalProdutos,
     activeCollections,
-    collectionsLast7Days,
     coletasHoje,
     departmentsRaw,
-    storeData
+    storeData,
+    coveredProductsResult,
+    evolutionData,
+    expiredCollections
   ] = await Promise.all([
     prisma.product.count({ where: { storeId } }),
     prisma.collection.findMany({
@@ -79,13 +84,6 @@ export default async function DashboardPage() {
       },
       orderBy: { expirationDate: 'asc' }
     }),
-    prisma.collection.findMany({
-      where: { 
-        storeId,
-        collectedAt: { gte: last7Days } 
-      },
-      include: { product: { include: { department: true } } }
-    }),
     prisma.collection.count({
       where: {
         storeId,
@@ -94,30 +92,35 @@ export default async function DashboardPage() {
     }),
     prisma.department.findMany({
       where: { storeId },
-      include: {
-        products: {
-          include: {
-            collections: {
-              where: {
-                storeId,
-                status: { not: 'collected' }
-              }
-            }
-          }
+      select: {
+        id: true,
+        name: true,
+        _count: {
+          select: { products: true }
         }
       }
     }),
     prisma.store.findUnique({
       where: { id: storeId },
       select: { name: true }
+    }),
+    prisma.collection.groupBy({
+      by: ['productId'],
+      where: { storeId }
+    }),
+    getEvolutionDataByRange(startFormattedDate, endFormattedDate),
+    prisma.collection.findMany({
+      where: {
+        storeId,
+        expirationDate: { lte: todayUTC }
+      },
+      select: {
+        quantity: true,
+        product: { select: { description: true } }
+      }
     })
   ]);
 
-  // Unique products covered
-  const coveredProductsResult = await prisma.collection.groupBy({
-    by: ['productId'],
-    where: { storeId }
-  });
   const coveredProductsCount = coveredProductsResult.length;
   const coveragePercent = totalProdutos > 0 ? Math.round((coveredProductsCount / totalProdutos) * 100) : 0;
 
@@ -176,57 +179,46 @@ export default async function DashboardPage() {
   });
 
 
-  // Processamento do Raio-X por Departamentos
+  // Processamento leve do Raio-X por Departamentos usando as coletas ativas já carregadas
+  const deptStatsMap = new Map<string, { totalItems: number; criticalCount: number; criticalQty: number; financialRisk: number }>();
+  activeCollections.forEach(col => {
+    const deptId = col.product?.departmentId;
+    if (!deptId) return;
+
+    const exp = new Date(col.expirationDate);
+    exp.setUTCHours(0, 0, 0, 0);
+    const days = Math.ceil((exp.getTime() - todayUTC.getTime()) / (1000 * 3600 * 24));
+
+    const current = deptStatsMap.get(deptId) || { totalItems: 0, criticalCount: 0, criticalQty: 0, financialRisk: 0 };
+    current.totalItems += col.quantity;
+
+    if (days <= 15) {
+      current.criticalCount += 1;
+      current.criticalQty += col.quantity;
+      current.financialRisk += col.quantity * parseItemPrice((col as any).tagPrice, col.priceChange);
+    }
+
+    deptStatsMap.set(deptId, current);
+  });
+
   const departmentHealthData: DepartmentHealth[] = departmentsRaw.map(dept => {
-    let totalItems = 0;
-    let criticalCount = 0;
-    let criticalQty = 0;
-    let financialRisk = 0;
-
-    dept.products.forEach(prod => {
-      prod.collections.forEach(col => {
-        const exp = new Date(col.expirationDate);
-        exp.setUTCHours(0, 0, 0, 0);
-        const days = Math.ceil((exp.getTime() - todayUTC.getTime()) / (1000 * 3600 * 24));
-        totalItems += col.quantity;
-
-        if (days <= 15) {
-          criticalCount += 1;
-          criticalQty += col.quantity;
-          financialRisk += col.quantity * parseItemPrice((col as any).tagPrice, col.priceChange);
-        }
-      });
-    });
-
-    const healthScore = totalItems > 0
-      ? Math.max(0, Math.min(100, Math.round(((totalItems - criticalQty) / totalItems) * 100)))
+    const stats = deptStatsMap.get(dept.id) || { totalItems: 0, criticalCount: 0, criticalQty: 0, financialRisk: 0 };
+    const healthScore = stats.totalItems > 0
+      ? Math.max(0, Math.min(100, Math.round(((stats.totalItems - stats.criticalQty) / stats.totalItems) * 100)))
       : 100;
 
     return {
       id: dept.id,
       name: dept.name,
-      totalProducts: dept.products.length,
-      totalItems,
-      criticalCount,
+      totalProducts: dept._count.products,
+      totalItems: stats.totalItems,
+      criticalCount: stats.criticalCount,
       healthScore,
-      financialRisk
+      financialRisk: stats.financialRisk
     };
   }).sort((a, b) => a.healthScore - b.healthScore); // Menor saúde primeiro para destacar ação
 
-  // Evolução Inicial dos Últimos 7 Dias (Inserções vs Vencimentos)
-  const endFormattedDate = todayUTC.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
-  const startFormattedDate = last7Days.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
-  const evolutionData = await getEvolutionDataByRange(startFormattedDate, endFormattedDate);
-
   // Top 5 Produtos com Maior Perda (Histórico)
-  const expiredCollections = await prisma.collection.findMany({
-    where: { 
-      storeId,
-      expirationDate: { lte: todayUTC } 
-    },
-    include: { product: true }
-  });
-
   const productLossMap = new Map<string, { count: number; qtd: number }>();
   expiredCollections.forEach(c => {
     const productName = c.product?.description || 'Desconhecido';

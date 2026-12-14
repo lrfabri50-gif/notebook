@@ -48,3 +48,31 @@ export async function deleteProduct(id: string) {
     throw new Error('Erro ao excluir produto');
   }
 }
+
+export async function clearAllProducts() {
+  const session = await getSession();
+  if (!session?.storeId || session.role !== 'admin') {
+    throw new Error('Apenas administradores podem limpar o catálogo de produtos.');
+  }
+
+  const storeId = session.storeId as string;
+
+  try {
+    const [deletedCollections, deletedProducts] = await prisma.$transaction([
+      prisma.collection.deleteMany({ where: { storeId } }),
+      prisma.product.deleteMany({ where: { storeId } }),
+    ]);
+
+    revalidatePath('/produtos');
+    revalidatePath('/dashboard');
+    revalidatePath('/relatorios');
+    return {
+      success: true,
+      deletedProducts: deletedProducts.count,
+      deletedCollections: deletedCollections.count,
+    };
+  } catch (err) {
+    console.error('Failed to clear products', err);
+    throw new Error('Erro ao limpar catálogo de produtos.');
+  }
+}
