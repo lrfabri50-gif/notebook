@@ -32,11 +32,10 @@ function LoginForm() {
 
       if (response.ok) {
         if (isNew) {
-          router.push('/meu-plano');
+          router.replace('/meu-plano');
         } else {
-          router.push('/dashboard');
+          router.replace('/dashboard');
         }
-        router.refresh();
       } else {
         setError(data.error || 'Erro ao realizar login');
       }

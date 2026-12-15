@@ -67,16 +67,54 @@ export async function POST(request: Request) {
 
     const firstLine = lines[0];
     const separator = firstLine.includes(';') ? ';' : ',';
+    const firstParts = firstLine.split(separator).map((p) => p.trim().replace(/^"|"$/g, '').toLowerCase());
 
     let startIdx = 0;
     const lowerFirstLine = firstLine.toLowerCase();
-    if (
+    const hasHeader =
       lowerFirstLine.includes('barras') ||
       lowerFirstLine.includes('cód') ||
       lowerFirstLine.includes('codigo') ||
-      lowerFirstLine.includes('desc')
-    ) {
+      lowerFirstLine.includes('desc') ||
+      lowerFirstLine.includes('grupo') ||
+      lowerFirstLine.includes('depart');
+    if (hasHeader) {
       startIdx = 1;
+    }
+
+    // Detecta automaticamente se a planilha está na ordem [GRUPO ; DESCRIÇÃO ; CÓD. BARRAS]
+    // em vez de [CÓD. BARRAS ; DESCRIÇÃO ; GRUPO]
+    let barcodeCol = 0;
+    let descCol = 1;
+    let deptCol = 2;
+
+    if (hasHeader) {
+      const col0IsGroup = /grupo|depart|depto|secao|seção|categ/.test(firstParts[0] || '');
+      const col2IsBarcode = /barra|ean|gtin|cod|cód/.test(firstParts[2] || '');
+      if (col0IsGroup || col2IsBarcode) {
+        deptCol = 0;
+        descCol = 1;
+        barcodeCol = 2;
+      }
+    } else {
+      // Sem cabeçalho: analisa até 25 linhas de amostra
+      let col0Numeric = 0;
+      let col2Numeric = 0;
+      let col0Text = 0;
+      const sampleEnd = Math.min(lines.length, startIdx + 25);
+      for (let i = startIdx; i < sampleEnd; i++) {
+        const p = lines[i].split(separator).map((v) => v.trim().replace(/^"|"$/g, ''));
+        const c0 = p[0] || '';
+        const c2 = p[2] || '';
+        if (/^\d{4,18}$/.test(c0)) col0Numeric++;
+        else if (/[a-zA-ZÀ-ÿ]{3,}/.test(c0)) col0Text++;
+        if (/^\d{4,18}$/.test(c2)) col2Numeric++;
+      }
+      if (col2Numeric > col0Numeric && col0Text >= col0Numeric) {
+        deptCol = 0;
+        descCol = 1;
+        barcodeCol = 2;
+      }
     }
 
     const parsedRows: ParsedRow[] = [];
@@ -84,13 +122,15 @@ export async function POST(request: Request) {
 
     for (let i = startIdx; i < lines.length; i++) {
       const parts = lines[i].split(separator);
-      const barcode = (parts[0] || '').trim().replace(/^"|"$/g, '');
-      const description = (parts[1] || '').trim().replace(/^"|"$/g, '');
-      const departmentName = (parts[2] || '').trim().replace(/^"|"$/g, '');
+      const rawBarcode = (parts[barcodeCol] || '').trim().replace(/^"|"$/g, '');
+      const description = (parts[descCol] || '').trim().replace(/^"|"$/g, '');
+      const rawDepartmentName = (parts[deptCol] || '').trim().replace(/^"|"$/g, '');
       const expirationStr = (parts[3] || '').trim().replace(/^"|"$/g, '');
       const quantityStr = (parts[4] || '').trim().replace(/^"|"$/g, '');
 
-      if (!barcode || !description) continue;
+      if (!description) continue;
+      const barcode = rawBarcode || 'SEM CODIGO';
+      if (!rawBarcode && !rawDepartmentName) continue;
 
       if (barcode.toUpperCase().includes('E+')) {
         return NextResponse.json(
@@ -100,6 +140,9 @@ export async function POST(request: Request) {
           { status: 400 }
         );
       }
+
+      // Proteção extra: nunca cria departamento com cara de código de barras puro (8+ dígitos)
+      const departmentName = /^\d{8,}$/.test(rawDepartmentName) ? '' : rawDepartmentName;
 
       if (departmentName) {
         const key = departmentName.toLowerCase();

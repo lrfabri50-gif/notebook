@@ -1,30 +1,38 @@
 import React from 'react';
 import { prisma } from '@/lib/prisma';
 import Link from 'next/link';
+import { getSession } from '@/lib/auth';
+import { redirect } from 'next/navigation';
 
 import RelatoriosTable from './RelatoriosTable';
 import { ExportData } from './ExportButtons';
 
 export default async function RelatoriosPage(props: { searchParams?: Promise<{ filter?: string }> }) {
+  const session = await getSession();
+  if (!session || !session.storeId) {
+    redirect('/login');
+  }
+  const storeId = session.storeId as string;
+
   const searchParams = await props.searchParams;
   const filter = searchParams?.filter || 'all';
 
   const now = new Date();
   
-  // Create where clause based on filter
-  let whereClause = {};
+  // Create where clause based on filter (sempre isolado por loja)
+  const whereClause: any = { storeId };
   if (filter === 'expired') {
-    whereClause = { expirationDate: { lte: now } };
+    whereClause.expirationDate = { lte: now };
   } else if (filter === 'expiring_30') {
     const next15 = new Date();
     next15.setDate(now.getDate() + 15);
     const next30 = new Date();
     next30.setDate(now.getDate() + 30);
-    whereClause = { expirationDate: { gt: next15, lte: next30 } };
+    whereClause.expirationDate = { gt: next15, lte: next30 };
   } else if (filter === 'expiring_15') {
     const next15 = new Date();
     next15.setDate(now.getDate() + 15);
-    whereClause = { expirationDate: { gt: now, lte: next15 } };
+    whereClause.expirationDate = { gt: now, lte: next15 };
   }
 
   const collections = await prisma.collection.findMany({

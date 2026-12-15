@@ -22,11 +22,11 @@ export async function getSubscriptionDetails() {
       users: {
         select: { id: true, name: true, email: true, role: true }
       },
-      products: {
-        select: { id: true }
-      },
-      collections: {
-        select: { id: true }
+      _count: {
+        select: {
+          products: true,
+          collections: true
+        }
       }
     }
   });
@@ -36,8 +36,8 @@ export async function getSubscriptionDetails() {
   return {
     subscription: store.subscription,
     activeUsersCount: store.users.length,
-    totalProductsCount: store.products.length,
-    totalCollectionsCount: store.collections.length,
+    totalProductsCount: store._count.products,
+    totalCollectionsCount: store._count.collections,
     storeName: store.name
   };
 }
